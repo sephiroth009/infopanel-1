@@ -3,11 +3,13 @@ using FlyleafLib.MediaPlayer;
 using InfoPanel.Extensions;
 using InfoPanel.Monitors.PluginProxies;
 using InfoPanel.Utils;
+using InfoPanel.Video;
 using Microsoft.Extensions.Caching.Memory;
 using SkiaSharp;
 using Svg.Skia;
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using Serilog;
 using System.IO;
@@ -15,6 +17,7 @@ using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
@@ -72,22 +75,58 @@ namespace InfoPanel.Models
 
         private readonly SKSvg? SKSvg;
 
-        private readonly Player? _backgroundVideoPlayer;
-        private readonly Config? _config;
+        // Video playback has two engines:
+        //  * _videoSource (FFmpegVideoSource): lightweight, demand-driven ffmpeg child process. Used for
+        //    local files while muted — the common case for panel backgrounds.
+        //  * _backgroundVideoPlayer (Flyleaf): full player. Used for streams (rtsp/http/m3u8), for local
+        //    files when the user turns the volume up (audio + A/V sync), and as a fallback.
+        private Player? _backgroundVideoPlayer;
+        private Config? _config;
+        private readonly FFmpegVideoSource? _videoSource;
+        private volatile bool _useFlyleaf;
+        private volatile bool _lightweightDisabled;
+        private int _engineSwitching;
+        private float _requestedVolume;
+        private readonly Dictionary<(int W, int H), (long Key, SKImage Image)> _videoFrameCache = new();
+        private byte[]? _snapshotPixelBuffer;
 
-        public TimeSpan? CurrentTime => TimeSpan.FromMilliseconds(_backgroundVideoPlayer?.CurTime / 10000 ?? 0);
-        public TimeSpan? Duration => TimeSpan.FromMilliseconds(_backgroundVideoPlayer?.Duration / 10000 ?? 0);
-        public double? FrameRate => _backgroundVideoPlayer?.VideoDecoder.VideoStream.FPS;
+        private bool UsingLightweightVideo => _videoSource != null && !_useFlyleaf;
 
-        public bool HasAudio => !_backgroundVideoPlayer?.Audio.Mute ?? false;
+        static LockedImage()
+        {
+            FFmpegVideoSource.LogInfo = message => Log.ForContext<FFmpegVideoSource>().Debug("{Message}", message);
+            FFmpegVideoSource.LogWarning = message => Log.ForContext<FFmpegVideoSource>().Warning("{Message}", message);
+        }
 
-        public bool IsLive => _backgroundVideoPlayer?.IsLive ?? false;
-        public Status? VideoPlayerStatus => _backgroundVideoPlayer?.Status;
+        public TimeSpan? CurrentTime => UsingLightweightVideo
+            ? _videoSource!.Position
+            : TimeSpan.FromMilliseconds(_backgroundVideoPlayer?.CurTime / 10000 ?? 0);
+
+        public TimeSpan? Duration => UsingLightweightVideo
+            ? _videoSource!.Info.Duration
+            : TimeSpan.FromMilliseconds(_backgroundVideoPlayer?.Duration / 10000 ?? 0);
+
+        public double? FrameRate => _videoSource != null
+            ? _videoSource.Info.Fps
+            : _backgroundVideoPlayer?.VideoDecoder.VideoStream.FPS;
+
+        public bool HasAudio => UsingLightweightVideo ? false : !_backgroundVideoPlayer?.Audio.Mute ?? false;
+
+        public bool IsLive => !UsingLightweightVideo && (_backgroundVideoPlayer?.IsLive ?? false);
+
+        public Status? VideoPlayerStatus => UsingLightweightVideo
+            ? Status.Playing
+            : _backgroundVideoPlayer?.Status;
 
         public float Volume
         {
             get
             {
+                if (_videoSource != null)
+                {
+                    return _requestedVolume;
+                }
+
                 if (_backgroundVideoPlayer?.Audio != null && _config?.Audio != null)
                 {
                     return (float)_backgroundVideoPlayer.Audio.Volume / _config.Audio.VolumeMax;
@@ -96,11 +135,21 @@ namespace InfoPanel.Models
             }
             set
             {
-                if (_backgroundVideoPlayer?.Audio != null && _config?.Audio != null)
+                // Clamp value between 0 and 1
+                value = Math.Clamp(value, 0f, 1f);
+                _requestedVolume = value;
+
+                var player = _backgroundVideoPlayer;
+                var config = _config;
+                if (player?.Audio != null && config?.Audio != null)
                 {
-                    // Clamp value between 0 and 1
-                    value = Math.Clamp(value, 0f, 1f);
-                    _backgroundVideoPlayer.Audio.Volume = (int)Math.Round(value * _config.Audio.VolumeMax);
+                    player.Audio.Volume = (int)Math.Round(value * config.Audio.VolumeMax);
+                }
+
+                // Local file: sound needs the full player; muted playback uses the lightweight decoder.
+                if (_videoSource != null)
+                {
+                    SetFlyleafEngine(value > 0 || _lightweightDisabled, value > 0 ? "volume turned up" : "muted");
                 }
             }
         }
@@ -170,34 +219,35 @@ namespace InfoPanel.Models
                         }
                     }
 
-                    try
+                    Type = ImageType.FFMPEG;
+
+                    bool isStream = ImagePath.StartsWith("rtsp://", StringComparison.OrdinalIgnoreCase)
+                        || ImagePath.StartsWith("rtsps://", StringComparison.OrdinalIgnoreCase)
+                        || ImagePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                        || ImagePath.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+                        || strippedUrl.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase)
+                        || strippedUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase);
+
+                    if (!isStream)
                     {
-                        Type = ImageType.FFMPEG;
-
-                        _config = new Config();
-                        _config.Player.AutoPlay = true;
-
-                        if(ImagePath.StartsWith("rtsp://", StringComparison.OrdinalIgnoreCase) || ImagePath.StartsWith("rtsps://", StringComparison.OrdinalIgnoreCase))
+                        _videoSource = FFmpegVideoSource.TryCreate(ImagePath);
+                        if (_videoSource != null)
                         {
-                            _config.Player.MaxLatency = TimeSpan.FromMilliseconds(100).Ticks; //100ms latency
+                            var info = _videoSource.Info;
+                            Width = info.Width;
+                            Height = info.Height;
+                            Frames = Math.Max(2, (long)(info.Duration.TotalSeconds * (info.Fps > 0 ? info.Fps : 30)));
+                            TotalFrameTime = info.Duration.Ticks;
+                            Loaded = true;
+                            return;
                         }
 
-                        // Inform the lib to refresh stats
-                        _config.Player.Stats = true;
-                        _config.Player.UICurTime = UIRefreshType.PerFrame; // Refresh CurTime on every frame for progress bar
+                        Log.Warning("Lightweight video decoder unavailable for {ImagePath}, using Flyleaf", ImagePath);
+                    }
 
-                        // Ensure snapshots are always up-to-date for streaming content
-                        _config.Player.SnapshotAlways = true;
-
-                        _backgroundVideoPlayer = new(_config)
-                        {
-                            LoopPlayback = true,
-                        };
-
-                        _backgroundVideoPlayer.Audio.Volume = 0; // Start muted
-                        _backgroundVideoPlayer.Open(ImagePath);
-
-                        Thread.Sleep(50);
+                    try
+                    {
+                        _backgroundVideoPlayer = CreateFlyleafPlayer(ImagePath, out _config);
 
                         Width = (int)_backgroundVideoPlayer.decoder.VideoStream.Width;
                         Height = (int)_backgroundVideoPlayer.decoder.VideoStream.Height;
@@ -619,6 +669,259 @@ namespace InfoPanel.Models
             }
         }
 
+        /// <summary>Creates and opens a (muted) Flyleaf player for the given path.</summary>
+        private static Player CreateFlyleafPlayer(string path, out Config config)
+        {
+            config = new Config();
+            config.Player.AutoPlay = true;
+
+            if (path.StartsWith("rtsp://", StringComparison.OrdinalIgnoreCase) || path.StartsWith("rtsps://", StringComparison.OrdinalIgnoreCase))
+            {
+                config.Player.MaxLatency = TimeSpan.FromMilliseconds(100).Ticks; //100ms latency
+            }
+
+            // Inform the lib to refresh stats
+            config.Player.Stats = true;
+            config.Player.UICurTime = UIRefreshType.PerFrame; // Refresh CurTime on every frame for progress bar
+
+            // Ensure snapshots are always up-to-date for streaming content
+            config.Player.SnapshotAlways = true;
+
+            // Snapshots are taken at panel size; no need for a decoder thread per core.
+            config.Decoder.VideoThreads = Math.Min(Environment.ProcessorCount, 4);
+
+            var player = new Player(config)
+            {
+                LoopPlayback = true,
+            };
+
+            player.Audio.Volume = 0; // Start muted
+            player.Open(path);
+
+            Thread.Sleep(50);
+
+            return player;
+        }
+
+        /// <summary>
+        /// Switches a local video between the lightweight decoder and Flyleaf (needed for audio).
+        /// Heavy work runs off the calling (render/UI) thread.
+        /// </summary>
+        private void SetFlyleafEngine(bool useFlyleaf, string reason)
+        {
+            var source = _videoSource;
+            if (source == null || IsDisposed)
+                return;
+
+            if (useFlyleaf == _useFlyleaf)
+                return;
+
+            if (Interlocked.Exchange(ref _engineSwitching, 1) == 1)
+                return; // a switch is in progress; it re-checks the wanted state when done
+
+            Task.Run(() =>
+            {
+                bool switched = false;
+                try
+                {
+                    if (useFlyleaf)
+                    {
+                        var position = source.Position;
+                        Logger.Information("Video {ImagePath}: switching to Flyleaf ({Reason})", ImagePath, reason);
+
+                        var player = CreateFlyleafPlayer(ImagePath, out var config);
+                        player.Audio.Volume = (int)Math.Round(_requestedVolume * config.Audio.VolumeMax);
+                        if (position.TotalMilliseconds > 500)
+                        {
+                            player.Seek((int)position.TotalMilliseconds);
+                        }
+
+                        lock (Lock)
+                        {
+                            if (IsDisposed)
+                            {
+                                player.Dispose();
+                                return;
+                            }
+
+                            _backgroundVideoPlayer = player;
+                            _config = config;
+                            _useFlyleaf = true;
+                            ClearVideoFrameCache();
+                        }
+                        switched = true;
+                    }
+                    else
+                    {
+                        Player? old;
+                        lock (Lock)
+                        {
+                            var player = _backgroundVideoPlayer;
+                            if (player != null)
+                            {
+                                source.Seek(TimeSpan.FromMilliseconds(player.CurTime / 10000));
+                            }
+
+                            old = player;
+                            _backgroundVideoPlayer = null;
+                            _config = null;
+                            _useFlyleaf = false;
+                            ClearVideoFrameCache();
+                        }
+
+                        Logger.Information("Video {ImagePath}: switching to lightweight decoder ({Reason})", ImagePath, reason);
+                        old?.Stop();
+                        old?.Dispose();
+                        switched = true;
+                    }
+                }
+                catch (Exception e)
+                {
+                    Logger.Error(e, "Video {ImagePath}: failed to switch playback engine", ImagePath);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _engineSwitching, 0);
+                }
+
+                // The volume may have changed while we were switching (don't retry after a failure).
+                bool wanted = _requestedVolume > 0 || _lightweightDisabled;
+                if (switched && wanted != _useFlyleaf && !IsDisposed)
+                {
+                    SetFlyleafEngine(wanted, "volume changed during switch");
+                }
+            });
+        }
+
+        private void ClearVideoFrameCache()
+        {
+            foreach (var entry in _videoFrameCache.Values)
+            {
+                entry.Image.Dispose();
+            }
+            _videoFrameCache.Clear();
+        }
+
+        /// <summary>
+        /// Lightweight path: one small BGRA frame per decoded frame, shared by every consumer.
+        /// Converted to an SKImage once per (size, frame) instead of once per consumer per tick.
+        /// Must be called with <see cref="Lock"/> held.
+        /// </summary>
+        private unsafe void AccessLightweightFrame(FFmpegVideoSource source, int targetWidth, int targetHeight, Action<SKImage> access)
+        {
+            source.RequestFrame(targetWidth, targetHeight);
+
+            var key = (targetWidth, targetHeight);
+            long sequence = source.Sequence;
+
+            if (_videoFrameCache.TryGetValue(key, out var cached) && cached.Key == sequence)
+            {
+                access(cached.Image);
+                return;
+            }
+
+            SKImage? image = null;
+            source.ReadLatestFrame((pixels, width, height, frameSequence) =>
+            {
+                sequence = frameSequence;
+                var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
+
+                fixed (byte* ptr = pixels)
+                {
+                    var frame = SKImage.FromPixelCopy(info, (IntPtr)ptr, width * 4);
+                    if (frame == null || (width == targetWidth && height == targetHeight))
+                    {
+                        image = frame;
+                        return;
+                    }
+
+                    // Another consumer drives the decoder at a different size: resample once and cache.
+                    using (frame)
+                    {
+                        using var surface = SKSurface.Create(new SKImageInfo(targetWidth, targetHeight, SKColorType.Bgra8888, SKAlphaType.Premul));
+                        if (surface == null)
+                            return;
+
+                        surface.Canvas.DrawImage(frame, new SKRect(0, 0, targetWidth, targetHeight),
+                            new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None));
+                        image = surface.Snapshot();
+                    }
+                }
+            });
+
+            if (image == null)
+            {
+                // Nothing decoded yet (decoder starting): keep showing the previous frame if we have one.
+                if (_videoFrameCache.TryGetValue(key, out cached))
+                {
+                    access(cached.Image);
+                }
+                return;
+            }
+
+            if (_videoFrameCache.Count > 8)
+            {
+                ClearVideoFrameCache();
+            }
+            else if (cached.Image != null)
+            {
+                cached.Image.Dispose();
+            }
+
+            _videoFrameCache[key] = (sequence, image);
+            access(image);
+        }
+
+        /// <summary>
+        /// Flyleaf path: snapshot only when the player has advanced to a new frame, and reuse the
+        /// pixel buffer. Must be called with <see cref="Lock"/> held.
+        /// </summary>
+        private unsafe void AccessFlyleafFrame(Player player, int targetWidth, int targetHeight, Action<SKImage> access)
+        {
+            var key = (targetWidth, targetHeight);
+            long curTime = player.CurTime;
+
+            if (_videoFrameCache.TryGetValue(key, out var cached) && cached.Key == curTime && curTime != 0)
+            {
+                access(cached.Image);
+                return;
+            }
+
+            var bitmapSource = player.TakeSnapshotToBitmapSource((uint)targetWidth, (uint)targetHeight);
+            if (bitmapSource == null)
+                return;
+
+            var info = new SKImageInfo(bitmapSource.PixelWidth, bitmapSource.PixelHeight, SKColorType.Bgra8888, SKAlphaType.Premul);
+            int size = info.RowBytes * info.Height;
+            if (_snapshotPixelBuffer == null || _snapshotPixelBuffer.Length != size)
+            {
+                _snapshotPixelBuffer = new byte[size];
+            }
+
+            bitmapSource.CopyPixels(_snapshotPixelBuffer, info.RowBytes, 0);
+
+            SKImage? image;
+            fixed (byte* ptr = _snapshotPixelBuffer)
+            {
+                image = SKImage.FromPixelCopy(info, (IntPtr)ptr, info.RowBytes);
+            }
+
+            if (image == null)
+                return;
+
+            if (_videoFrameCache.Count > 8)
+            {
+                ClearVideoFrameCache();
+            }
+            else if (cached.Image != null)
+            {
+                cached.Image.Dispose();
+            }
+
+            _videoFrameCache[key] = (curTime, image);
+            access(image);
+        }
+
         public static SKImage ConvertBitmapSourceToSKImage(BitmapSource bitmapSource)
         {
             var info = new SKImageInfo(bitmapSource.PixelWidth, bitmapSource.PixelHeight, SKColorType.Bgra8888, SKAlphaType.Premul);
@@ -691,14 +994,24 @@ namespace InfoPanel.Models
 
                 if (Type == ImageType.FFMPEG)
                 {
-                    if (_backgroundVideoPlayer != null)
+                    var source = _videoSource;
+                    if (source != null && !_useFlyleaf)
                     {
-                        var bitmapSource = _backgroundVideoPlayer.TakeSnapshotToBitmapSource((uint)targetWidth, (uint)targetHeight);
-                        if (bitmapSource != null)
+                        if (source.Failed && !_lightweightDisabled)
                         {
-                            using var image = ConvertBitmapSourceToSKImage(bitmapSource);
-                            access(image);
+                            Logger.Warning("Video {ImagePath}: lightweight decoder failed, falling back to Flyleaf", ImagePath);
+                            _lightweightDisabled = true;
+                            SetFlyleafEngine(true, "lightweight decoder failed");
                         }
+
+                        AccessLightweightFrame(source, targetWidth, targetHeight, access);
+                        return;
+                    }
+
+                    var player = _backgroundVideoPlayer;
+                    if (player != null)
+                    {
+                        AccessFlyleafFrame(player, targetWidth, targetHeight, access);
                     }
 
                     return;
@@ -812,6 +1125,10 @@ namespace InfoPanel.Models
 
                     _backgroundVideoPlayer?.Stop();
                     _backgroundVideoPlayer?.Dispose();
+                    _backgroundVideoPlayer = null;
+
+                    _videoSource?.Dispose();
+                    ClearVideoFrameCache();
 
                     _codec?.Dispose();
                     _stream?.Dispose();
