@@ -7,6 +7,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace InfoPanel.Video
 {
@@ -111,6 +112,16 @@ namespace InfoPanel.Video
         private volatile bool _failed;
         private volatile bool _disposed;
         private readonly Queue<string> _stderrTail = new();
+
+        // Pre-decoded frame cache (see VideoFrameCache). Once ready, playback needs no decoder.
+        private sealed record CachePlayback(VideoFrameCache Cache, long EpochTimestamp, double StartPosition);
+        private volatile CachePlayback? _playback;
+        private bool _cacheBuilding;          // guarded by _ctl
+        private bool _cacheLoadingFromDisk;   // guarded by _ctl
+        private bool _cacheGaveUp;            // guarded by _ctl
+        private int _cacheBuilds;             // guarded by _ctl
+        private const int MaxCacheBuilds = 3;
+        private readonly CancellationTokenSource _disposeCts = new();
 
         private sealed class DemandStat
         {
@@ -339,7 +350,14 @@ namespace InfoPanel.Video
 
         public double OutputFps
         {
-            get { lock (_ctl) { return _outFps > 0 ? _outFps : EffectiveSourceFps; } }
+            get
+            {
+                var playback = _playback;
+                if (playback != null)
+                    return playback.Cache.Fps;
+
+                lock (_ctl) { return _outFps > 0 ? _outFps : EffectiveSourceFps; }
+            }
         }
 
         private double EffectiveSourceFps => Info.Fps > 0 ? Info.Fps : DefaultFps;
@@ -349,20 +367,68 @@ namespace InfoPanel.Video
         {
             get
             {
+                var playback = _playback;
+                if (playback != null)
+                {
+                    return TimeSpan.FromSeconds(CacheFrameIndex(playback, Stopwatch.GetTimestamp()) / playback.Cache.Fps);
+                }
+
                 double seconds;
                 lock (_ctl)
                 {
-                    seconds = _startPosition;
-                    if (_process != null && _outFps > 0)
-                        seconds += Interlocked.Read(ref _framesRead) / _outFps;
+                    seconds = StreamingPositionLocked();
                 }
 
-                var total = Info.Duration.TotalSeconds;
-                if (total > 0)
-                    seconds %= total;
-
-                return TimeSpan.FromSeconds(Math.Max(0, seconds));
+                return TimeSpan.FromSeconds(seconds);
             }
+        }
+
+        /// <summary>True once the whole video is pre-decoded and playing from memory.</summary>
+        public bool IsPlayingFromCache => _playback != null;
+
+        private double StreamingPositionLocked()
+        {
+            double seconds = _startPosition;
+            if (_process != null && _outFps > 0)
+                seconds += Interlocked.Read(ref _framesRead) / _outFps;
+
+            var total = Info.Duration.TotalSeconds;
+            if (total > 0)
+                seconds %= total;
+
+            return Math.Max(0, seconds);
+        }
+
+        private static long CacheFrameIndex(CachePlayback playback, long now)
+        {
+            var count = playback.Cache.Frames.Count;
+            var elapsed = playback.StartPosition + Elapsed(playback.EpochTimestamp, now).TotalSeconds;
+            var index = (long)Math.Floor(elapsed * playback.Cache.Fps);
+            index %= count;
+            return index < 0 ? index + count : index;
+        }
+
+        /// <summary>
+        /// When the video is pre-decoded, returns the JPEG for the current time. <paramref name="key"/>
+        /// identifies the frame (same key = same image), so callers decode each frame only once.
+        /// </summary>
+        public bool TryGetCachedFrame(out byte[] jpeg, out long key, out int width, out int height)
+        {
+            var playback = _playback;
+            if (playback == null)
+            {
+                jpeg = Array.Empty<byte>();
+                key = 0;
+                width = height = 0;
+                return false;
+            }
+
+            long index = CacheFrameIndex(playback, Stopwatch.GetTimestamp());
+            jpeg = playback.Cache.Frames[(int)index];
+            key = ((long)playback.Cache.Id << 32) | index;
+            width = playback.Cache.Width;
+            height = playback.Cache.Height;
+            return true;
         }
 
         /// <summary>
@@ -425,6 +491,10 @@ namespace InfoPanel.Video
                 var seconds = Math.Max(0, position.TotalSeconds);
                 var total = Info.Duration.TotalSeconds;
                 _startPosition = total > 0 ? seconds % total : 0;
+
+                var playback = _playback;
+                if (playback != null)
+                    _playback = playback with { EpochTimestamp = Stopwatch.GetTimestamp(), StartPosition = _startPosition };
             }
         }
 
@@ -492,12 +562,35 @@ namespace InfoPanel.Video
 
                 var outSize = FitOutputSize(wantedSize.W, wantedSize.H);
                 var outFps = Math.Min(EffectiveSourceFps, wantedFps);
+                bool warmedUp = rateKnown || demandAge >= TimeSpan.FromSeconds(1);
 
-                // 2. Not running: start. On a cold start wait briefly until the consumer rate is
+                // 2. Pre-decoded cache: build it once the consumer size/rate is known; while it
+                //    plays, no decoder runs at all.
+                var playback = _playback;
+                bool cacheCovers = playback != null
+                    && playback.Cache.Width >= outSize.W * 0.95
+                    && playback.Cache.Height >= outSize.H * 0.95
+                    && playback.Cache.Fps >= outFps - 0.5;
+
+                if (!cacheCovers && warmedUp && !_cacheBuilding && !_cacheGaveUp)
+                    StartCacheBuildLocked(outSize.W, outSize.H, outFps);
+
+                if (playback != null)
+                {
+                    if (_process != null)
+                        StopLocked(savePosition: false);
+                    return;
+                }
+
+                // A cache file exists on disk and is being loaded: don't spin up a live decoder for it.
+                if (_cacheBuilding && _cacheLoadingFromDisk)
+                    return;
+
+                // 3. Not running: start live decoding. On a cold start wait briefly until the consumer rate is
                 //    measured, so we don't start at a default rate and restart right away.
                 if (_process == null)
                 {
-                    if (!rateKnown && demandAge < TimeSpan.FromSeconds(1))
+                    if (!warmedUp)
                         return;
 
                     if (now >= _nextStartAllowedTimestamp)
@@ -505,7 +598,7 @@ namespace InfoPanel.Video
                     return;
                 }
 
-                // 3. Running but never produced a frame: this decode strategy does not work here.
+                // 4. Running but never produced a frame: this decode strategy does not work here.
                 if (!_firstFrame && Elapsed(_startTimestamp, now) > FirstFrameTimeout)
                 {
                     LogWarning?.Invoke($"Video '{Path}': no frame from ffmpeg ({_tier}) within {FirstFrameTimeout.TotalSeconds}s.");
@@ -514,7 +607,7 @@ namespace InfoPanel.Video
                     return;
                 }
 
-                // 4. Running: adapt size / rate to what the consumers actually need.
+                // 5. Running: adapt size / rate to what the consumers actually need.
                 if (Elapsed(_lastRestartTimestamp, now) < MinRestartInterval)
                     return;
 
@@ -608,6 +701,87 @@ namespace InfoPanel.Video
         // Process management (all under _ctl)
         // =========================================================================================
 
+        private void StartCacheBuildLocked(int width, int height, double fps)
+        {
+            if (_cacheBuilds >= MaxCacheBuilds)
+            {
+                _cacheGaveUp = true;
+                return;
+            }
+
+            _cacheBuilds++;
+            _cacheBuilding = true;
+
+            var cacheFile = VideoFrameCache.GetCacheFilePath(Path, width, height, fps);
+            _cacheLoadingFromDisk = File.Exists(cacheFile);
+            bool hardware = OperatingSystem.IsWindows() && _tier != Tier.Software;
+            var token = _disposeCts.Token;
+
+            Task.Factory.StartNew(() =>
+            {
+                VideoFrameCache? cache = null;
+                string? error = null;
+                var stopwatch = Stopwatch.StartNew();
+
+                try
+                {
+                    cache = VideoFrameCache.TryLoad(cacheFile, width, height, fps);
+                    if (cache != null)
+                    {
+                        LogInfo?.Invoke($"Video '{Path}': loaded pre-decoded frames from cache, {cache}");
+                    }
+                    else
+                    {
+                        LogInfo?.Invoke($"Video '{Path}': pre-decoding to {width}x{height}@{fps:0.##}...");
+                        cache = VideoFrameCache.Build(_ffmpegPath, Path, width, height, fps, hardware, token, out error);
+                        if (cache == null && hardware && !token.IsCancellationRequested && error?.StartsWith("frames exceed", StringComparison.Ordinal) != true)
+                        {
+                            LogWarning?.Invoke($"Video '{Path}': hardware pre-decode failed ({error}), retrying in software.");
+                            cache = VideoFrameCache.Build(_ffmpegPath, Path, width, height, fps, false, token, out error);
+                        }
+
+                        if (cache != null)
+                        {
+                            LogInfo?.Invoke($"Video '{Path}': pre-decoded {cache} in {stopwatch.Elapsed.TotalSeconds:0.0}s");
+                            cache.Save(cacheFile);
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    error = e.Message;
+                    cache = null;
+                }
+
+                lock (_ctl)
+                {
+                    _cacheBuilding = false;
+                    _cacheLoadingFromDisk = false;
+
+                    if (_disposed)
+                        return;
+
+                    if (cache == null)
+                    {
+                        _cacheGaveUp = true;
+                        LogWarning?.Invoke($"Video '{Path}': not pre-decoding ({error}); staying on live decoding.");
+                        return;
+                    }
+
+                    // Continue from where playback is now.
+                    var current = _playback;
+                    double position = current != null
+                        ? CacheFrameIndex(current, Stopwatch.GetTimestamp()) / current.Cache.Fps
+                        : StreamingPositionLocked();
+
+                    _playback = new CachePlayback(cache, Stopwatch.GetTimestamp(), position);
+                    StopLocked(savePosition: false);
+                }
+
+                try { _supervisor.Change(0, SupervisorPeriodMs); } catch (ObjectDisposedException) { }
+            }, token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+
         private Tier FirstAvailableTier()
         {
             if (!OperatingSystem.IsWindows())
@@ -669,7 +843,7 @@ namespace InfoPanel.Video
                 return;
             }
 
-            ChildProcessJob.Assign(process);
+            AssignToChildJob(process);
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { /* best effort */ }
 
             int generation = ++_generation;
@@ -869,7 +1043,7 @@ namespace InfoPanel.Video
         private static TimeSpan Elapsed(long from, long to) =>
             TimeSpan.FromSeconds((to - from) / (double)Stopwatch.Frequency);
 
-        private static void TryKill(Process process)
+        internal static void TryKill(Process process)
         {
             try
             {
@@ -879,12 +1053,16 @@ namespace InfoPanel.Video
             catch { /* already gone */ }
         }
 
+        internal static void AssignToChildJob(Process process) => ChildProcessJob.Assign(process);
+
         public void Dispose()
         {
             if (_disposed)
                 return;
 
             _disposed = true;
+            try { _disposeCts.Cancel(); } catch { }
+            _playback = null;
 
             lock (_ctl)
             {

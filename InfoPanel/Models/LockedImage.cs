@@ -89,6 +89,8 @@ namespace InfoPanel.Models
         private float _requestedVolume;
         private readonly Dictionary<(int W, int H), (long Key, SKImage Image)> _videoFrameCache = new();
         private byte[]? _snapshotPixelBuffer;
+        private SKImage? _videoFrame;                 // latest lightweight frame at decoder/cache size
+        private long _videoFrameKey = long.MinValue;
 
         private bool UsingLightweightVideo => _videoSource != null && !_useFlyleaf;
 
@@ -795,6 +797,14 @@ namespace InfoPanel.Models
 
         private void ClearVideoFrameCache()
         {
+            ClearScaledVideoFrames();
+            _videoFrame?.Dispose();
+            _videoFrame = null;
+            _videoFrameKey = long.MinValue;
+        }
+
+        private void ClearScaledVideoFrames()
+        {
             foreach (var entry in _videoFrameCache.Values)
             {
                 entry.Image.Dispose();
@@ -803,73 +813,99 @@ namespace InfoPanel.Models
         }
 
         /// <summary>
-        /// Lightweight path: one small BGRA frame per decoded frame, shared by every consumer.
-        /// Converted to an SKImage once per (size, frame) instead of once per consumer per tick.
-        /// Must be called with <see cref="Lock"/> held.
+        /// Lightweight path. The source either plays a pre-decoded JPEG frame cache (no decoder
+        /// running at all) or live-decodes small BGRA frames. Either way each video frame is turned
+        /// into an SKImage once and shared by every consumer; consumers at another size get one
+        /// resampled copy per frame. Must be called with <see cref="Lock"/> held.
         /// </summary>
         private unsafe void AccessLightweightFrame(FFmpegVideoSource source, int targetWidth, int targetHeight, Action<SKImage> access)
         {
             source.RequestFrame(targetWidth, targetHeight);
 
-            var key = (targetWidth, targetHeight);
-            long sequence = source.Sequence;
+            if (source.TryGetCachedFrame(out var jpeg, out var cacheKey, out _, out _))
+            {
+                if (cacheKey != _videoFrameKey || _videoFrame == null)
+                {
+                    using var bitmap = SKBitmap.Decode(jpeg);
+                    var decoded = bitmap != null ? SKImage.FromBitmap(bitmap) : null;
+                    if (decoded != null)
+                    {
+                        SetVideoFrame(decoded, cacheKey);
+                    }
+                }
+            }
+            else
+            {
+                // Live decoding. Negative keys never collide with cache keys (always >= 2^32).
+                long liveKey = -source.Sequence - 1;
+                if (liveKey != _videoFrameKey || _videoFrame == null)
+                {
+                    SKImage? frame = null;
+                    source.ReadLatestFrame((pixels, width, height, sequence) =>
+                    {
+                        liveKey = -sequence - 1;
+                        var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
+                        fixed (byte* ptr = pixels)
+                        {
+                            frame = SKImage.FromPixelCopy(info, (IntPtr)ptr, width * 4);
+                        }
+                    });
 
-            if (_videoFrameCache.TryGetValue(key, out var cached) && cached.Key == sequence)
+                    if (frame != null)
+                    {
+                        SetVideoFrame(frame, liveKey);
+                    }
+                }
+            }
+
+            var current = _videoFrame;
+            if (current == null)
+            {
+                return; // nothing decoded yet
+            }
+
+            if (current.Width == targetWidth && current.Height == targetHeight)
+            {
+                access(current);
+                return;
+            }
+
+            // This consumer draws at another size than the one driving the decoder/cache.
+            var sizeKey = (targetWidth, targetHeight);
+            if (_videoFrameCache.TryGetValue(sizeKey, out var cached) && cached.Key == _videoFrameKey)
             {
                 access(cached.Image);
                 return;
             }
 
-            SKImage? image = null;
-            source.ReadLatestFrame((pixels, width, height, frameSequence) =>
+            using var surface = SKSurface.Create(new SKImageInfo(targetWidth, targetHeight, SKColorType.Bgra8888, SKAlphaType.Premul));
+            if (surface == null)
             {
-                sequence = frameSequence;
-                var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
-
-                fixed (byte* ptr = pixels)
-                {
-                    var frame = SKImage.FromPixelCopy(info, (IntPtr)ptr, width * 4);
-                    if (frame == null || (width == targetWidth && height == targetHeight))
-                    {
-                        image = frame;
-                        return;
-                    }
-
-                    // Another consumer drives the decoder at a different size: resample once and cache.
-                    using (frame)
-                    {
-                        using var surface = SKSurface.Create(new SKImageInfo(targetWidth, targetHeight, SKColorType.Bgra8888, SKAlphaType.Premul));
-                        if (surface == null)
-                            return;
-
-                        surface.Canvas.DrawImage(frame, new SKRect(0, 0, targetWidth, targetHeight),
-                            new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None));
-                        image = surface.Snapshot();
-                    }
-                }
-            });
-
-            if (image == null)
-            {
-                // Nothing decoded yet (decoder starting): keep showing the previous frame if we have one.
-                if (_videoFrameCache.TryGetValue(key, out cached))
-                {
-                    access(cached.Image);
-                }
                 return;
             }
 
+            surface.Canvas.DrawImage(current, new SKRect(0, 0, targetWidth, targetHeight),
+                new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None));
+            var scaled = surface.Snapshot();
+
             if (_videoFrameCache.Count > 8)
             {
-                ClearVideoFrameCache();
+                ClearScaledVideoFrames();
             }
             else if (cached.Image != null)
             {
                 cached.Image.Dispose();
             }
 
-            _videoFrameCache[key] = (sequence, image);
-            access(image);
+            _videoFrameCache[sizeKey] = (_videoFrameKey, scaled);
+            access(scaled);
+        }
+
+        private void SetVideoFrame(SKImage frame, long key)
+        {
+            _videoFrame?.Dispose();
+            _videoFrame = frame;
+            _videoFrameKey = key;
         }
 
         /// <summary>
@@ -911,7 +947,7 @@ namespace InfoPanel.Models
 
             if (_videoFrameCache.Count > 8)
             {
-                ClearVideoFrameCache();
+                ClearScaledVideoFrames();
             }
             else if (cached.Image != null)
             {
