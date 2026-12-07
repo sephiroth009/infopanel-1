@@ -77,6 +77,19 @@ namespace InfoPanel.Views.Components
             }
         }
 
+        private void ButtonNewScreenCapture_Click(object sender, RoutedEventArgs e)
+        {
+            if (SharedModel.Instance.SelectedProfile is Profile selectedProfile)
+            {
+                var item = new ScreenCaptureDisplayItem("Screen", selectedProfile)
+                {
+                    Width = selectedProfile.Width,
+                    Height = selectedProfile.Height,
+                };
+                SharedModel.Instance.AddDisplayItem(item);
+            }
+        }
+
         private void ButtonGroup_Click(object sender, RoutedEventArgs e)
         {
             var groupDisplayItem = new GroupDisplayItem

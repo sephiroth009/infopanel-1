@@ -89,6 +89,8 @@ public abstract partial class DisplayItem : ObservableObject, ICloneable
                     return "Shape";
                 case GuideDisplayItem:
                     return "Guide";
+                case ScreenCaptureDisplayItem:
+                    return "Screen";
                 default:
                     return "";
             }

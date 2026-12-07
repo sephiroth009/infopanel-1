@@ -509,6 +509,11 @@
                                     <components:ShapeProperties ShapeDisplayItem="{Binding}" />
                                 </StackPanel>
                             </DataTemplate>
+                            <DataTemplate DataType="{x:Type models:ScreenCaptureDisplayItem}">
+                                <StackPanel Orientation="Vertical">
+                                    <components:ScreenCaptureProperties ScreenCaptureDisplayItem="{Binding}" />
+                                </StackPanel>
+                            </DataTemplate>
                             <DataTemplate DataType="{x:Type models:GuideDisplayItem}">
                                 <components:GuideProperties />
                             </DataTemplate>

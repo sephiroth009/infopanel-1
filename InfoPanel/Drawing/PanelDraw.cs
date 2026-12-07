@@ -1,4 +1,5 @@
 using FlyleafLib.MediaPlayer;
+using InfoPanel.Capture;
 using InfoPanel.Extensions;
 using InfoPanel.Models;
 using InfoPanel.Plugins;
@@ -649,6 +650,18 @@ namespace InfoPanel.Drawing
 
                         break;
                     }
+                case ScreenCaptureDisplayItem screenCaptureDisplayItem:
+                    {
+                        var width = scale == 1 ? screenCaptureDisplayItem.Width : (int)Math.Floor(screenCaptureDisplayItem.Width * scale);
+                        var height = scale == 1 ? screenCaptureDisplayItem.Height : (int)Math.Floor(screenCaptureDisplayItem.Height * scale);
+
+                        if (width > 0 && height > 0)
+                        {
+                            DrawScreenCapture(g, screenCaptureDisplayItem, x, y, width, height, preview);
+                        }
+
+                        break;
+                    }
                 case GuideDisplayItem guideDisplayItem:
                     {
                         if (SKColor.TryParse(guideDisplayItem.Color, out _))
@@ -670,6 +683,144 @@ namespace InfoPanel.Drawing
             {
                 selectedRectangles.Add(new SelectedRectangle(displayItem.EvaluateBounds(), displayItem.Rotation));
             }
+        }
+
+        private static void DrawScreenCapture(SkiaGraphics g, ScreenCaptureDisplayItem item, int x, int y, int width, int height, bool preview)
+        {
+            var session = ScreenCapture.GetSession(item.MonitorDeviceName);
+
+            // Profile thumbnails only reuse the last frame; they never keep a capture running.
+            if (!preview)
+            {
+                session.RequestFrame(item.MaxFps);
+            }
+
+            var canvas = g.Canvas;
+            var dest = new SKRect(x, y, x + width, y + height);
+
+            canvas.Save();
+            if (item.Rotation != 0)
+            {
+                canvas.RotateDegrees(item.Rotation, dest.MidX, dest.MidY);
+            }
+            canvas.ClipRect(dest);
+
+            bool drawn = session.UseLatestFrame((image, rotationClockwise, pointer) =>
+            {
+                // Size of the capture when shown upright.
+                bool quarterTurn = rotationClockwise == 90 || rotationClockwise == 270;
+                float uprightWidth = quarterTurn ? image.Height : image.Width;
+                float uprightHeight = quarterTurn ? image.Width : image.Height;
+                var full = new SKRect(0, 0, uprightWidth, uprightHeight);
+
+                var src = full;
+                if (item.CropWidth > 0 && item.CropHeight > 0)
+                {
+                    src = SKRect.Create(item.CropX, item.CropY, item.CropWidth, item.CropHeight);
+                    if (!src.IntersectsWith(full))
+                    {
+                        src = full;
+                    }
+                    else
+                    {
+                        src.Intersect(full);
+                    }
+                }
+
+                var target = dest;
+                if (item.Fit != ScreenCaptureDisplayItem.FitMode.Stretch)
+                {
+                    float fitScale = item.Fit == ScreenCaptureDisplayItem.FitMode.Fit
+                        ? Math.Min(dest.Width / src.Width, dest.Height / src.Height)
+                        : Math.Max(dest.Width / src.Width, dest.Height / src.Height);
+                    float w = src.Width * fitScale;
+                    float h = src.Height * fitScale;
+                    target = SKRect.Create(dest.MidX - w / 2, dest.MidY - h / 2, w, h);
+                }
+
+                float sx = target.Width / src.Width;
+                float sy = target.Height / src.Height;
+
+                if (item.Fit == ScreenCaptureDisplayItem.FitMode.Fit)
+                {
+                    using var background = new SKPaint { Color = SKColors.Black };
+                    canvas.DrawRect(dest, background);
+                }
+
+                canvas.Save();
+                canvas.Translate(target.Left, target.Top);
+                canvas.Scale(sx, sy);
+                canvas.Translate(-src.Left, -src.Top);
+
+                // Native (scan-out) orientation -> upright.
+                switch (rotationClockwise)
+                {
+                    case 90:
+                        canvas.Translate(uprightWidth, 0);
+                        break;
+                    case 180:
+                        canvas.Translate(uprightWidth, uprightHeight);
+                        break;
+                    case 270:
+                        canvas.Translate(0, uprightHeight);
+                        break;
+                }
+                canvas.RotateDegrees(rotationClockwise);
+                canvas.DrawImage(image, 0, 0, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None));
+                canvas.Restore();
+
+                if (item.ShowCursor && pointer is SKPointI p)
+                {
+                    var upright = rotationClockwise switch
+                    {
+                        90 => new SKPoint(image.Height - p.Y, p.X),
+                        180 => new SKPoint(image.Width - p.X, image.Height - p.Y),
+                        270 => new SKPoint(p.Y, image.Width - p.X),
+                        _ => new SKPoint(p.X, p.Y),
+                    };
+
+                    float px = target.Left + (upright.X - src.Left) * sx;
+                    float py = target.Top + (upright.Y - src.Top) * sy;
+                    DrawCursorArrow(canvas, px, py, Math.Clamp(Math.Min(sx, sy), 0.6f, 2f));
+                }
+            });
+
+            if (!drawn)
+            {
+                using var background = new SKPaint { Color = new SKColor(0x20, 0x20, 0x20) };
+                canvas.DrawRect(dest, background);
+
+                using var textPaint = new SKPaint { Color = SKColors.Gray, IsAntialias = true };
+                using var font = new SKFont(SKTypeface.Default, Math.Max(10, Math.Min(width, height) / 12f));
+                var label = string.IsNullOrEmpty(item.MonitorDeviceName) ? "Screen capture (primary)" : $"Screen capture {item.MonitorDeviceName.TrimStart('\\', '.')}";
+                canvas.DrawText(label, dest.MidX, dest.MidY, SKTextAlign.Center, font, textPaint);
+            }
+
+            canvas.Restore();
+        }
+
+        private static void DrawCursorArrow(SKCanvas canvas, float x, float y, float scale)
+        {
+            using var path = new SKPath();
+            path.MoveTo(0, 0);
+            path.LineTo(0, 16);
+            path.LineTo(4, 12);
+            path.LineTo(7, 18);
+            path.LineTo(9, 17);
+            path.LineTo(6, 11);
+            path.LineTo(11, 11);
+            path.Close();
+
+            canvas.Save();
+            canvas.Translate(x, y);
+            canvas.Scale(scale);
+
+            using var fill = new SKPaint { Color = SKColors.White, IsAntialias = true, Style = SKPaintStyle.Fill };
+            using var stroke = new SKPaint { Color = SKColors.Black, IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1 };
+            canvas.DrawPath(path, fill);
+            canvas.DrawPath(path, stroke);
+
+            canvas.Restore();
         }
 
         private static SKBitmap CreateVideoOverlay(float imageWidth, double progress, TimeSpan currentTime, TimeSpan duration, double frameRate, float volume, Status playerStatus)

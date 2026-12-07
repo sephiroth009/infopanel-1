@@ -45,6 +45,13 @@
             Icon="{ui:SymbolIcon DrawShape20}"
             ToolTip="Add a shape item" />
         <ui:Button
+            x:Name="ButtonNewScreenCapture"
+            Margin="10,0,0,0"
+            Appearance="Success"
+            Click="ButtonNewScreenCapture_Click"
+            Icon="{ui:SymbolIcon Desktop20}"
+            ToolTip="Add a live screen capture (use with a virtual display to make the panel a secondary monitor)" />
+        <ui:Button
             x:Name="ButtonGroup"
             Margin="10,0,0,0"
             Appearance="Success"
