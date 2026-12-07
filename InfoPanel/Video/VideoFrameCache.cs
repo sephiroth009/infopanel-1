@@ -1,7 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -27,8 +25,7 @@ namespace InfoPanel.Video
         /// <summary>Total size of the on-disk cache folder; oldest files are removed beyond this.</summary>
         public const long MaxDiskBytes = 2L * 1024 * 1024 * 1024;
 
-        private const int JpegQuality = 3; // ffmpeg -q:v, 2 (best) .. 31
-        private const string FormatVersion = "v1";
+        private const string FormatVersion = "v2-skia85";
 
         private static int _nextId;
 
@@ -70,7 +67,7 @@ namespace InfoPanel.Video
                 file.Exists ? file.LastWriteTimeUtc.Ticks : 0,
                 width, height,
                 fps.ToString("0.###", CultureInfo.InvariantCulture),
-                JpegQuality, FormatVersion);
+                FormatVersion);
 
             var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..24].ToLowerInvariant();
             return System.IO.Path.Combine(CacheDirectory, $"{hash}_{width}x{height}.mjpg");
@@ -153,117 +150,69 @@ namespace InfoPanel.Video
         // =========================================================================================
 
         /// <summary>
-        /// Decodes the whole file once (as fast as possible, low priority) into JPEG frames.
-        /// Returns null if ffmpeg fails, the result would exceed <see cref="MaxMemoryBytes"/>, or it is cancelled.
+        /// Decodes the whole file once into JPEG frames of <paramref name="width"/>x<paramref name="height"/>
+        /// (display orientation) at <paramref name="fps"/>. Returns null if decoding fails, the result
+        /// would exceed <see cref="MaxMemoryBytes"/>, or it is cancelled.
         /// </summary>
-        public static VideoFrameCache? Build(string ffmpegPath, string videoPath, int width, int height, double fps,
-            bool hardwareDecode, CancellationToken cancellationToken, out string? error)
+        public static VideoFrameCache? Build(VideoFrameDecoder decoder, JpegFrameEncoder encoder,
+            string videoPath, int width, int height, double fps, double sourceFps, int rotationClockwise,
+            CancellationToken cancellationToken, out string? error)
         {
             error = null;
-            var args = new List<string> { "-hide_banner", "-nostdin", "-loglevel", "error" };
-            if (hardwareDecode)
-                args.AddRange(new[] { "-hwaccel", "d3d11va" });
 
-            args.AddRange(new[]
-            {
-                "-threads", "2",
-                "-i", videoPath,
-                "-an", "-sn", "-dn",
-                "-vf", $"fps={fps.ToString("0.###", CultureInfo.InvariantCulture)},scale={width}:{height}:flags=bicubic",
-                "-c:v", "mjpeg",
-                "-q:v", JpegQuality.ToString(CultureInfo.InvariantCulture),
-                "-threads", "2",
-                "-f", "image2pipe",
-                "pipe:1",
-            });
+            // Decode in the stored orientation; the encoder rotates into display orientation.
+            bool quarterTurn = rotationClockwise == 90 || rotationClockwise == 270;
+            int decodeWidth = quarterTurn ? height : width;
+            int decodeHeight = quarterTurn ? width : height;
 
-            var psi = new ProcessStartInfo(ffmpegPath)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            foreach (var arg in args)
-                psi.ArgumentList.Add(arg);
+            var frames = new List<byte[]>();
+            long total = 0;
 
-            Process process;
             try
             {
-                process = Process.Start(psi) ?? throw new InvalidOperationException("Process.Start returned null");
+                decoder(videoPath, decodeWidth, decodeHeight, fps, sourceFps, cancellationToken, (bgra, w, h) =>
+                {
+                    var jpeg = encoder(bgra, w, h, rotationClockwise, width, height)
+                        ?? throw new InvalidOperationException("JPEG encoding failed.");
+
+                    frames.Add(jpeg);
+                    total += jpeg.Length;
+                    if (total > MaxMemoryBytes)
+                        throw new TooLargeException();
+                });
             }
-            catch (Exception e) when (e is Win32Exception or InvalidOperationException or IOException)
+            catch (TooLargeException)
             {
-                error = e.Message;
+                error = $"frames exceed {MaxMemoryBytes / 1024 / 1024} MB";
+                return null;
+            }
+            catch (OperationCanceledException)
+            {
+                error = "cancelled";
+                return null;
+            }
+            catch (Exception e)
+            {
+                // Keep what decoded fine if the file is merely truncated/corrupt near the end.
+                if (frames.Count < 2)
+                {
+                    error = e.Message;
+                    return null;
+                }
+                FFmpegVideoSource.LogWarning?.Invoke($"Video '{videoPath}': decode stopped early ({e.Message}); using {frames.Count} frames.");
+            }
+
+            if (frames.Count == 0)
+            {
+                error = "no frames decoded";
                 return null;
             }
 
-            using (process)
-            using (cancellationToken.Register(() => FFmpegVideoSource.TryKill(process)))
-            {
-                FFmpegVideoSource.AssignToChildJob(process);
-                try { process.PriorityClass = ProcessPriorityClass.Idle; } catch { }
+            return new VideoFrameCache(width, height, fps, frames);
+        }
 
-                var stderr = new StringBuilder();
-                process.ErrorDataReceived += (_, e) =>
-                {
-                    if (e.Data != null && stderr.Length < 4000)
-                        stderr.AppendLine(e.Data);
-                };
-                process.BeginErrorReadLine();
-
-                using var output = new MemoryStream(4 << 20);
-                var buffer = new byte[1 << 16];
-                bool tooLarge = false;
-
-                try
-                {
-                    var stream = process.StandardOutput.BaseStream;
-                    int read;
-                    while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
-                    {
-                        output.Write(buffer, 0, read);
-                        if (output.Length > MaxMemoryBytes)
-                        {
-                            tooLarge = true;
-                            FFmpegVideoSource.TryKill(process);
-                            break;
-                        }
-                    }
-                }
-                catch (Exception e) when (e is IOException or ObjectDisposedException)
-                {
-                }
-
-                try { process.WaitForExit(5000); } catch { }
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    error = "cancelled";
-                    return null;
-                }
-
-                if (tooLarge)
-                {
-                    error = $"frames exceed {MaxMemoryBytes / 1024 / 1024} MB";
-                    return null;
-                }
-
-                if (!process.HasExited || process.ExitCode != 0)
-                {
-                    error = $"ffmpeg exit code {(process.HasExited ? process.ExitCode : -1)}: {stderr.ToString().Trim()}";
-                    return null;
-                }
-
-                var frames = SplitJpegStream(output.GetBuffer().AsSpan(0, (int)output.Length));
-                if (frames.Count == 0)
-                {
-                    error = "no frames produced";
-                    return null;
-                }
-
-                return new VideoFrameCache(width, height, fps, frames);
-            }
+        private sealed class TooLargeException : Exception
+        {
         }
 
         // =========================================================================================

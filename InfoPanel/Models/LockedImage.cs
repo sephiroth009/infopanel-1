@@ -84,7 +84,6 @@ namespace InfoPanel.Models
         private Config? _config;
         private readonly FFmpegVideoSource? _videoSource;
         private volatile bool _useFlyleaf;
-        private volatile bool _lightweightDisabled;
         private int _engineSwitching;
         private float _requestedVolume;
         private readonly Dictionary<(int W, int H), (long Key, SKImage Image)> _videoFrameCache = new();
@@ -96,8 +95,66 @@ namespace InfoPanel.Models
 
         static LockedImage()
         {
-            FFmpegVideoSource.LogInfo = message => Log.ForContext<FFmpegVideoSource>().Debug("{Message}", message);
+            FFmpegVideoSource.LogInfo = message => Log.ForContext<FFmpegVideoSource>().Information("{Message}", message);
             FFmpegVideoSource.LogWarning = message => Log.ForContext<FFmpegVideoSource>().Warning("{Message}", message);
+            FFmpegVideoSource.Decoder ??= InProcessVideoDecoder.Decode;
+            FFmpegVideoSource.Encoder ??= EncodeJpegFrame;
+        }
+
+        /// <summary>
+        /// Flyleaf is needed when the user wants sound, or while the pre-decoded frames are not
+        /// available (being built, or the video cannot be pre-decoded).
+        /// </summary>
+        private bool WantFlyleaf()
+        {
+            var source = _videoSource;
+            if (source == null || _requestedVolume > 0)
+                return true;
+
+            return source.CacheState is VideoCacheState.Building or VideoCacheState.Unavailable;
+        }
+
+        /// <summary>JPEG-encodes one decoded frame for the video frame cache (rotating it upright if needed).</summary>
+        private static unsafe byte[]? EncodeJpegFrame(ReadOnlySpan<byte> bgra, int width, int height, int rotationClockwise, int outWidth, int outHeight)
+        {
+            const int quality = 85;
+            var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
+
+            fixed (byte* ptr = bgra)
+            {
+                using var pixmap = new SKPixmap(info, (IntPtr)ptr, width * 4);
+
+                if (rotationClockwise == 0)
+                {
+                    using var data = pixmap.Encode(SKEncodedImageFormat.Jpeg, quality);
+                    return data?.ToArray();
+                }
+
+                using var source = SKImage.FromPixels(pixmap);
+                using var surface = SKSurface.Create(new SKImageInfo(outWidth, outHeight, SKColorType.Bgra8888, SKAlphaType.Premul));
+                if (source == null || surface == null)
+                    return null;
+
+                var canvas = surface.Canvas;
+                switch (rotationClockwise)
+                {
+                    case 90:
+                        canvas.Translate(outWidth, 0);
+                        break;
+                    case 180:
+                        canvas.Translate(outWidth, outHeight);
+                        break;
+                    case 270:
+                        canvas.Translate(0, outHeight);
+                        break;
+                }
+                canvas.RotateDegrees(rotationClockwise);
+                canvas.DrawImage(source, 0, 0);
+
+                using var rotated = surface.Snapshot();
+                using var encoded = rotated.Encode(SKEncodedImageFormat.Jpeg, quality);
+                return encoded?.ToArray();
+            }
         }
 
         public TimeSpan? CurrentTime => UsingLightweightVideo
@@ -151,7 +208,7 @@ namespace InfoPanel.Models
                 // Local file: sound needs the full player; muted playback uses the lightweight decoder.
                 if (_videoSource != null)
                 {
-                    SetFlyleafEngine(value > 0 || _lightweightDisabled, value > 0 ? "volume turned up" : "muted");
+                    SetFlyleafEngine(WantFlyleaf(), value > 0 ? "volume turned up" : "muted");
                 }
             }
         }
@@ -787,7 +844,7 @@ namespace InfoPanel.Models
                 }
 
                 // The volume may have changed while we were switching (don't retry after a failure).
-                bool wanted = _requestedVolume > 0 || _lightweightDisabled;
+                bool wanted = WantFlyleaf();
                 if (switched && wanted != _useFlyleaf && !IsDisposed)
                 {
                     SetFlyleafEngine(wanted, "volume changed during switch");
@@ -813,15 +870,12 @@ namespace InfoPanel.Models
         }
 
         /// <summary>
-        /// Lightweight path. The source either plays a pre-decoded JPEG frame cache (no decoder
-        /// running at all) or live-decodes small BGRA frames. Either way each video frame is turned
-        /// into an SKImage once and shared by every consumer; consumers at another size get one
-        /// resampled copy per frame. Must be called with <see cref="Lock"/> held.
+        /// Pre-decoded playback: decodes the JPEG for the current time once, shares it with every
+        /// consumer, and keeps one resampled copy per additional consumer size.
+        /// Must be called with <see cref="Lock"/> held.
         /// </summary>
-        private unsafe void AccessLightweightFrame(FFmpegVideoSource source, int targetWidth, int targetHeight, Action<SKImage> access)
+        private void AccessCachedVideoFrame(FFmpegVideoSource source, int targetWidth, int targetHeight, Action<SKImage> access)
         {
-            source.RequestFrame(targetWidth, targetHeight);
-
             if (source.TryGetCachedFrame(out var jpeg, out var cacheKey, out _, out _))
             {
                 if (cacheKey != _videoFrameKey || _videoFrame == null)
@@ -831,29 +885,6 @@ namespace InfoPanel.Models
                     if (decoded != null)
                     {
                         SetVideoFrame(decoded, cacheKey);
-                    }
-                }
-            }
-            else
-            {
-                // Live decoding. Negative keys never collide with cache keys (always >= 2^32).
-                long liveKey = -source.Sequence - 1;
-                if (liveKey != _videoFrameKey || _videoFrame == null)
-                {
-                    SKImage? frame = null;
-                    source.ReadLatestFrame((pixels, width, height, sequence) =>
-                    {
-                        liveKey = -sequence - 1;
-                        var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
-                        fixed (byte* ptr = pixels)
-                        {
-                            frame = SKImage.FromPixelCopy(info, (IntPtr)ptr, width * 4);
-                        }
-                    });
-
-                    if (frame != null)
-                    {
-                        SetVideoFrame(frame, liveKey);
                     }
                 }
             }
@@ -1031,17 +1062,22 @@ namespace InfoPanel.Models
                 if (Type == ImageType.FFMPEG)
                 {
                     var source = _videoSource;
-                    if (source != null && !_useFlyleaf)
+                    if (source != null)
                     {
-                        if (source.Failed && !_lightweightDisabled)
+                        // Always report the size we draw at: it decides the pre-decoded frame size.
+                        source.RequestFrame(targetWidth, targetHeight);
+
+                        bool wantFlyleaf = WantFlyleaf();
+                        if (wantFlyleaf != _useFlyleaf)
                         {
-                            Logger.Warning("Video {ImagePath}: lightweight decoder failed, falling back to Flyleaf", ImagePath);
-                            _lightweightDisabled = true;
-                            SetFlyleafEngine(true, "lightweight decoder failed");
+                            SetFlyleafEngine(wantFlyleaf, wantFlyleaf ? $"pre-decoded frames {source.CacheState}" : "pre-decoded frames ready");
                         }
 
-                        AccessLightweightFrame(source, targetWidth, targetHeight, access);
-                        return;
+                        if (!_useFlyleaf)
+                        {
+                            AccessCachedVideoFrame(source, targetWidth, targetHeight, access);
+                            return;
+                        }
                     }
 
                     var player = _backgroundVideoPlayer;
